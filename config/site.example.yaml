@@ -1,0 +1,29 @@
+site:
+  site_id: "1"
+  timezone: "auto"
+  latitude: -35.0847036
+  longitude: 138.5910657
+  pv_capacity_kwp: 10.0
+  inverter_rated_power_kw: 10.0
+  panel_tilt_degree: 25.0
+  panel_azimuth_compass_degree: 0.0
+  system_derate_factor: 0.88
+  site_factor: 1.0
+
+forecast:
+  horizon_hours: 24
+  interval_minutes: 15
+  point_count: 96
+  model_version: "pv-clearsky-openmeteo-v1"
+
+open_meteo:
+  endpoint: "https://api.open-meteo.com/v1/forecast"
+  provider: "open-meteo"
+  request_timeout_seconds: 20
+  max_attempts: 3
+
+tablestore:
+  endpoint: "https://pvForecast.cn-shanghai.ots.aliyuncs.com"
+  instance_name: "pvForecast"
+  credentials_csv_path: "config/secrets/aliyun_tablestore_credentials.csv"
+  create_tables_if_not_exists: true

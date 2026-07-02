@@ -1,0 +1,481 @@
+# Codex Prompt：PV 发电预测 MVP
+
+请实现一个 Python 版 PV 发电预测 MVP。
+
+## 背景
+
+项目用于开发阶段的单电站光伏发电预测。当前只做 PV 发电预测，不做储能调度策略，不做分时电价控制，不做负载预测，不做机器学习训练。
+
+## 第一轮目标
+
+1. 从 `config/site.yaml` 读取单个电站配置。
+2. 根据经纬度推断 timezone；如果 timezone 为具体 IANA timezone，则直接使用；如果为 `"auto"`，使用 `timezonefinder` 自动推断。
+3. 当前电站经纬度为 `-35.0847036, 138.5910657`，`timezone="auto"` 时预期推断为 `Australia/Adelaide`。
+4. 使用 Open-Meteo Forecast API 获取未来 24 小时、15 分钟粒度天气数据。
+5. 保存 Open-Meteo 原始响应到阿里云 Tablestore。
+6. 解析 Open-Meteo `minutely_15` 数据，并保存 96 个气象点到 Tablestore。
+7. 使用 clear-sky baseline + weather adjustment + temperature adjustment 生成 96 个 PV 发电预测点。
+8. 保存 96 个 PV 预测点到 Tablestore。
+9. 如果 Tablestore 表不存在，自动创建表结构。
+10. 提供 CLI 命令：`python -m pv_forecast run --config config/site.yaml`
+11. 提供 dry-run 模式：`python -m pv_forecast run --config config/site.yaml --dry-run`
+12. 添加 `README.md`、`.env.example`、`config/site.example.yaml`、pytest 单元测试。
+
+## 技术栈
+
+- Python >= 3.11
+- httpx
+- pydantic
+- PyYAML
+- tablestore
+- pvlib
+- pandas
+- numpy
+- tenacity
+- timezonefinder
+- pytest
+- ruff
+
+## 项目结构建议
+
+```text
+pv-forecast/
+  README.md
+  AGENTS.md
+  pyproject.toml
+  .env.example
+  .gitignore
+
+  config/
+    site.example.yaml
+    secrets/
+      .gitkeep
+
+  pv_forecast/
+    __init__.py
+    __main__.py
+    cli.py
+    config.py
+    logging_config.py
+
+    clients/
+      __init__.py
+      open_meteo_client.py
+      tablestore_client.py
+
+    models/
+      __init__.py
+      site_config.py
+      weather.py
+      forecast.py
+
+    services/
+      __init__.py
+      weather_ingestion_service.py
+      pv_forecast_service.py
+      tablestore_writer.py
+
+    algorithms/
+      __init__.py
+      clearsky.py
+      pv_baseline.py
+      interpolation.py
+
+    utils/
+      __init__.py
+      time_utils.py
+      solar_geometry.py
+      json_utils.py
+      credentials.py
+
+  tests/
+    test_config.py
+    test_credentials.py
+    test_open_meteo_client.py
+    test_pv_baseline.py
+    test_tablestore_writer.py
+    test_table_creation.py
+    test_cli.py
+```
+
+## 当前电站配置
+
+```yaml
+site_id: "1"
+timezone: "auto"
+expected_timezone_after_auto_detect: "Australia/Adelaide"
+latitude: -35.0847036
+longitude: 138.5910657
+pv_capacity_kwp: 10.0
+inverter_rated_power_kw: 10.0
+panel_tilt_degree: 25.0
+panel_azimuth_compass_degree: 0.0
+system_derate_factor: 0.88
+site_factor: 1.0
+```
+
+注意：
+
+- `panel_azimuth_compass_degree` 使用指南针方位：`0 = North, 90 = East, 180 = South, 270 = West`。
+- 当前站点位于澳大利亚，住宅光伏常规朝北，所以 `panel_azimuth_compass_degree=0` 是合理默认。
+- 不要自动改写用户显式配置的组件朝向。
+
+## Open-Meteo 请求
+
+Endpoint:
+
+```text
+https://api.open-meteo.com/v1/forecast
+```
+
+参数：
+
+- `latitude`
+- `longitude`
+- `timezone`
+- `forecast_minutely_15=96`
+- `minutely_15`:
+  - `temperature_2m`
+  - `cloud_cover`
+  - `shortwave_radiation`
+  - `direct_radiation`
+  - `direct_normal_irradiance`
+  - `diffuse_radiation`
+  - `global_tilted_irradiance`
+  - `global_tilted_irradiance_instant`
+  - `weather_code`
+  - `is_day`
+- `tilt = panel_tilt_degree`
+- `azimuth = open_meteo_azimuth_degree`
+
+### 方位角转换
+
+用户配置使用指南针方位：
+
+```text
+0 = North, 90 = East, 180 = South, 270 = West
+```
+
+Open-Meteo azimuth 定义：
+
+```text
+0 = South, -90 = East, 90 = West, ±180 = North
+```
+
+转换函数：
+
+```python
+open_meteo_azimuth = normalize_to_minus_180_180(panel_azimuth_compass_degree - 180)
+```
+
+示例：
+
+```text
+compass 0 North -> Open-Meteo -180 或 180
+compass 90 East -> Open-Meteo -90
+compass 180 South -> Open-Meteo 0
+compass 270 West -> Open-Meteo 90
+```
+
+### Open-Meteo 容错
+
+- 如果 `global_tilted_irradiance_instant` 不被 API 支持或返回缺失，降级使用 `global_tilted_irradiance`。
+- 如果 GTI 字段都缺失，降级使用 `shortwave_radiation`。
+- 如果辐照字段都缺失，降级使用 `cloud_cover`。
+- 如果 Open-Meteo 请求失败，仍然生成 clear-sky fallback 预测。
+
+## 预测时间
+
+- `forecast_issue_time` 使用程序运行开始时间，保存为 UTC epoch milliseconds 和 ISO 字符串。
+- `target_time` 使用 Open-Meteo 返回的 15 分钟时间点，并确保 timezone-aware。
+- 如果 Open-Meteo 返回的点数超过 96，筛选 `forecast_start` 之后的前 96 个点。
+- `forecast_start` 建议取当前时间向上取整到下一个 15 分钟边界。
+- 所有预测点 `target_time` 间隔必须为 15 分钟。
+- 预测覆盖未来 24 小时，共 96 点。
+
+## 预测算法
+
+```text
+forecast_power_kw =
+  clear_sky_power_kw
+  × weather_factor
+  × temperature_factor
+  × system_derate_factor
+  × site_factor
+```
+
+### clear_sky
+
+- 使用 `pvlib` 计算太阳位置、clear-sky irradiance 和 POA irradiance。
+- `clear_sky_power_kw = pv_capacity_kwp × clear_sky_poa_wm2 / 1000`。
+- 如果 `clear_sky_poa_wm2 <= 0`，`forecast_power_kw` 必须为 0。
+
+### weather_factor
+
+优先使用 Open-Meteo `global_tilted_irradiance_instant`。
+如果不存在，使用 `global_tilted_irradiance`。
+如果不存在，使用 `shortwave_radiation / clear_sky_ghi`。
+如果辐照字段都不可用，使用 `cloud_cover` 进行折减。
+
+建议逻辑：
+
+```text
+if global_tilted_irradiance_instant or global_tilted_irradiance exists:
+    weather_factor = weather_poa_wm2 / clear_sky_poa_wm2
+    weather_factor = clamp(weather_factor, 0.0, 1.10)
+elif shortwave_radiation exists and clear_sky_ghi > 0:
+    weather_factor = shortwave_radiation / clear_sky_ghi
+    weather_factor = clamp(weather_factor, 0.0, 1.10)
+elif cloud_cover exists:
+    weather_factor = 1 - 0.75 * cloud_cover / 100
+    weather_factor = clamp(weather_factor, 0.05, 1.0)
+else:
+    weather_factor = 1.0
+```
+
+### temperature_factor
+
+```text
+temperature_factor = 1 - 0.004 × max(0, temperature_2m_c - 25)
+temperature_factor = clamp(temperature_factor, 0.85, 1.05)
+```
+
+## 边界约束
+
+- 夜间预测必须为 0。
+- `is_day == 0` 时预测必须为 0。
+- `solar_elevation <= 0` 时预测必须为 0。
+- `clear_sky_poa_wm2 <= 0` 时预测必须为 0。
+- `forecast_power_kw >= 0`。
+- `forecast_power_kw <= inverter_rated_power_kw`。
+- 如果 `inverter_rated_power_kw` 缺失，则用 `pv_capacity_kwp` 作为上限。
+- `forecast_energy_kwh = forecast_power_kw × interval_minutes / 60`。
+- `model_version = "pv-clearsky-openmeteo-v1"`。
+- `weather_provider = "open-meteo"`。
+
+## Tablestore
+
+实例信息：
+
+```yaml
+endpoint: "https://pvForecast.cn-shanghai.ots.aliyuncs.com"
+instance_name: "pvForecast"
+```
+
+### AccessKey
+
+- 不要把 AccessKey ID 或 AccessKey Secret 写入 `config/site.yaml`。
+- 不要写入 README。
+- 不要写入源码。
+- 不要写入测试文件。
+- 不要打印到日志。
+- Codex 运行时会把 CSV 密钥文件放到项目配置目录下面：`config/secrets/aliyun_tablestore_credentials.csv`
+
+### 密钥加载规则
+
+1. 优先读取环境变量：
+   - `TABLESTORE_ACCESS_KEY_ID`
+   - `TABLESTORE_ACCESS_KEY_SECRET`
+2. 如果环境变量不存在，则读取 CSV 文件：
+   - `config/secrets/aliyun_tablestore_credentials.csv`
+3. CSV 文件可能包含列名：
+   - `AccessKey ID`
+   - `AccessKey Secret`
+   或：
+   - `AccessKeyId`
+   - `AccessKeySecret`
+   或：
+   - `access_key_id`
+   - `access_key_secret`
+4. CSV 解析需要兼容 UTF-8 BOM、空格和大小写差异。
+5. 如果密钥缺失，真实运行应报错；dry-run 不应要求密钥存在。
+
+必须生成 `.gitignore`：
+
+```gitignore
+.env
+config/secrets/*
+!config/secrets/.gitkeep
+!config/secrets/README.md
+*.key
+*.pem
+```
+
+不得提交真实 CSV 密钥文件。
+
+## 需要写入三张表
+
+1. `weather_openmeteo_raw`
+2. `weather_openmeteo_points`
+3. `pv_forecast`
+
+如果 config 中 `create_tables_if_not_exists=true`，则程序启动时自动检查并创建缺失表。
+
+## 自动建表要求
+
+- 使用 Tablestore Python SDK 创建宽表。
+- 不使用时序模型。
+- 如果表已存在，跳过创建。
+- 如果表已存在但主键结构不兼容，抛出明确错误。
+- 不得自动删除表。
+- 不得自动重建表。
+- 不得调用 `delete_table` / `drop_table`。
+- `table_options` 使用永久 TTL，`max_version=1`。
+- reserved throughput 使用开发阶段默认 / 0 CU 配置。
+
+## 表 1：weather_openmeteo_raw
+
+主键：
+
+```text
+site_id STRING
+issue_ts_ms INTEGER
+provider STRING
+```
+
+属性列：
+
+```text
+issue_time_iso STRING
+fetched_at_ts_ms INTEGER
+fetched_at_iso STRING
+request_params_json STRING
+http_status INTEGER
+response_json STRING
+response_sha256 STRING
+forecast_horizon_hours INTEGER
+interval_minutes INTEGER
+timezone STRING
+model_version STRING
+error_message STRING
+```
+
+## 表 2：weather_openmeteo_points
+
+主键：
+
+```text
+site_id STRING
+issue_ts_ms INTEGER
+target_ts_ms INTEGER
+```
+
+属性列：
+
+```text
+issue_time_iso STRING
+target_time_iso STRING
+horizon_minutes INTEGER
+temperature_2m_c DOUBLE
+cloud_cover_percent DOUBLE
+shortwave_radiation_wm2 DOUBLE
+direct_radiation_wm2 DOUBLE
+direct_normal_irradiance_wm2 DOUBLE
+diffuse_radiation_wm2 DOUBLE
+global_tilted_irradiance_wm2 DOUBLE
+global_tilted_irradiance_instant_wm2 DOUBLE
+weather_code INTEGER
+is_day INTEGER
+provider STRING
+timezone STRING
+raw_available BOOLEAN
+created_at_ts_ms INTEGER
+```
+
+## 表 3：pv_forecast
+
+主键：
+
+```text
+site_id STRING
+issue_ts_ms INTEGER
+target_ts_ms INTEGER
+```
+
+属性列：
+
+```text
+issue_time_iso STRING
+target_time_iso STRING
+horizon_minutes INTEGER
+forecast_power_kw DOUBLE
+forecast_energy_kwh DOUBLE
+clear_sky_power_kw DOUBLE
+clear_sky_poa_wm2 DOUBLE
+weather_adjusted_poa_wm2 DOUBLE
+weather_factor DOUBLE
+temperature_factor DOUBLE
+system_derate_factor DOUBLE
+site_factor DOUBLE
+pv_capacity_kwp DOUBLE
+inverter_rated_power_kw DOUBLE
+panel_tilt_degree DOUBLE
+panel_azimuth_compass_degree DOUBLE
+open_meteo_azimuth_degree DOUBLE
+weather_provider STRING
+weather_issue_ts_ms INTEGER
+model_version STRING
+confidence_score DOUBLE
+created_at_ts_ms INTEGER
+```
+
+## 写入策略
+
+- 每次运行生成 1 行 `weather_openmeteo_raw`。
+- 每次运行生成 96 行 `weather_openmeteo_points`。
+- 每次运行生成 96 行 `pv_forecast`。
+- 使用 `batch_write_row` 分批写入，每批不超过 100 行。
+- 如果某批失败，需要记录失败行并抛出异常。
+- dry-run 模式不得写入 Tablestore，只打印摘要和前后若干预测点。
+
+## confidence_score
+
+- `0.90`：Open-Meteo 成功，GTI/GTI instant、temperature、is_day 均可用。
+- `0.75`：Open-Meteo 成功，但 GTI 缺失，使用 GHI 或 cloud_cover fallback。
+- `0.50`：Open-Meteo 成功但字段缺失较多。
+- `0.30`：Open-Meteo 失败，使用 clear-sky fallback。
+
+## Open-Meteo fallback
+
+- 如果 Open-Meteo 请求失败，仍然生成 clear-sky baseline 预测。
+- fallback 时 `weather_factor = 1.0`。
+- fallback 时 `confidence_score = 0.30`。
+- fallback 时如果不是 dry-run，并且 Tablestore 可用，`weather_openmeteo_raw` 仍应写入一行错误记录，记录 `http_status`、`error_message`、`request_params_json`。
+- fallback 时 `weather_openmeteo_points` 可不写入，或者写入 `raw_available=false` 的空天气点；实现时请选择一种方式并在 README 说明。
+
+## 测试要求
+
+- 单元测试不得访问真实 Open-Meteo。
+- 单元测试不得访问真实 Tablestore。
+- 单元测试不得读取真实 `config/secrets/aliyun_tablestore_credentials.csv`。
+- 使用 fake CSV 测试 credentials loader。
+- 使用 mock client 测试 Open-Meteo 响应解析。
+- 使用 mock writer 测试写入行数。
+- 测试夜间 `forecast_power_kw` 为 0。
+- 测试 `forecast_power_kw` 不超过 `inverter_rated_power_kw`。
+- 测试方位角转换：
+  - `0 -> -180 或 180`
+  - `90 -> -90`
+  - `180 -> 0`
+  - `270 -> 90`
+- 测试 `timezone="auto"` 时能推断出 `Australia/Adelaide`。
+- 测试 dry-run 不需要密钥文件。
+- 测试 `create_tables_if_not_exists=true` 时会调用 `ensure_tables`。
+- `pytest` 必须通过。
+- `ruff check` 必须通过。
+
+## 验收标准
+
+1. `python -m pv_forecast run --config config/site.example.yaml --dry-run` 可以成功执行。
+2. dry-run 输出 96 个预测点摘要。
+3. 使用真实 CSV 密钥文件后，`python -m pv_forecast run --config config/site.yaml` 可以自动建表并写入 Tablestore。
+4. 成功运行后：
+   - `weather_openmeteo_raw` 写入 1 行。
+   - `weather_openmeteo_points` 写入 96 行。
+   - `pv_forecast` 写入 96 行。
+5. 所有预测点 `target_time` 间隔为 15 分钟。
+6. 所有预测点覆盖未来 24 小时。
+7. 夜间预测为 0。
+8. 预测功率不超过 10.0 kW。
+9. 不泄露 AccessKey。
+10. README 包含安装、配置、密钥文件放置、dry-run、真实运行、自动建表、限制说明。
